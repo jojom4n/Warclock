@@ -210,7 +210,7 @@ static class Air
         public readonly double[] C;
         public ThreatGrid(P a, P b, List<Threat> th)
         {
-            const double M = 80000;   // margin covers CAS hold points (46 km) and orbit/egress offsets (25–30 km)
+            const double M = 150000;   // margin covers CAS hold points (46 km), orbit/egress offsets (25-30 km), and detours around SAM screens
             X0 = Math.Min(a.X, b.X) - M; Z0 = Math.Min(a.Z, b.Z) - M;
             GH = Math.Max(1, (int)Math.Ceiling((Math.Max(a.X, b.X) + M - X0) / GC));
             GW = Math.Max(1, (int)Math.Ceiling((Math.Max(a.Z, b.Z) + M - Z0) / GC));
@@ -223,13 +223,13 @@ static class Air
                 foreach (var t in th)
                 {
                     double d = Geo.Dist(c.X, c.Z, t.X, t.Z);
-                    if (d < t.R + GC) cost += t.Leth * 3 * (1.2 - Math.Min(1, d / (t.R + GC)) * 0.6);
+                    if (d < t.R + GC) cost += t.Leth * 8 * (1.2 - Math.Min(1, d / (t.R + GC)) * 0.6);   // crossing a ring is clearly more expensive than a reasonable detour
                 }
-                if (l2 > 0)   // tiny off-axis penalty: A* tie-breaks (equal-cost staircases) toward the direct line, well below any threat cost
+                if (l2 > 0)   // tiny off-axis penalty: A* tie-breaks (equal-cost staircases) toward the direct line, still well below any threat cost (40 km off-axis = 0.4 < 9.6)
                 {
                     double f = Math.Clamp(((c.X - a.X) * dx + (c.Z - a.Z) * dz) / l2, 0, 1);
                     double ex = c.X - (a.X + f * dx), ez = c.Z - (a.Z + f * dz);
-                    cost += Math.Sqrt(ex * ex + ez * ez) * 0.000001;
+                    cost += Math.Sqrt(ex * ex + ez * ez) * 0.00001;
                 }
                 C[i] = cost;
             }
@@ -840,7 +840,8 @@ static class Air
             pts[^1] = (pts[^1].P, "push", "Push");
             pts.Add((ip, "ip", "IP"));
             pts.Add((tgt, "target", "Target"));
-            var eg = Geo.Move(tgt, (Geo.Brg(tgt, home) + 50) % 360, 30000);
+            var ebrg = Enumerable.Range(0, 12).Select(i => (Geo.Brg(tgt, home) + i * 30) % 360).MinBy(c => grid.CostAt(Geo.Move(tgt, c, 30000)));   // quietest egress side, like the CAS station arm
+            var eg = Geo.Move(tgt, ebrg, 30000);
             pts.Add((eg, "egress", "Egress"));
         }
         var outb = Way(pts[^1].P, lp);
