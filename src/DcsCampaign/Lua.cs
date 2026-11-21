@@ -3,12 +3,12 @@ using System.Text;
 
 namespace DcsCampaign;
 
-/// Lua-Tabellen lesen (DCS-Datendateien) und schreiben (.miz). Tabellen = Dictionary mit String-Schlüsseln ("1","2",… für Listen).
+/// Read Lua tables (DCS data files) and write them (.miz). Tables = Dictionary with string keys ("1","2",… for lists).
 static class Lua
 {
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-    /// Alle Zuweisungen "name = <wert>" bzw. "local name = <wert>" auf oberster Ebene.
+    /// All top-level assignments "name = <value>" or "local name = <value>".
     public static Dictionary<string, object?> Parse(string s)
     {
         var r = new Dictionary<string, object?>();
@@ -91,7 +91,7 @@ static class Lua
                 if (id == "false") return false;
                 if (id == "nil") return null;
                 Ws();
-                if (I < s.Length && s[I] == '(')   // _("Text") u. ä. -> erstes Argument
+                if (I < s.Length && s[I] == '(')   // _("Text") etc. -> first argument
                 {
                     I++;
                     object? a = null;
@@ -175,7 +175,7 @@ static class Lua
         }
     }
 
-    // ---------- Schreiben ----------
+    // ---------- Writing ----------
 
     public static string Write(string name, object? v)
     {

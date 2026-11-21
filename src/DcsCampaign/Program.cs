@@ -128,6 +128,13 @@ static class Program
         double perDay = sw.Elapsed.TotalSeconds / 3;
         Check(perDay < 10, $"Tempo {perDay:0.00} s Rechenzeit pro Kriegstag");
         Check(w.Flights.All(f => double.IsFinite(f.X) && double.IsFinite(f.Z) && double.IsFinite(f.Alt)), "Flugpositionen gültig");
+        Check(w.Flights.All(f =>
+        {
+            double len = 0;
+            for (int i = 1; i < f.Route.Count; i++) len += Geo.Dist(f.Route[i - 1].X, f.Route[i - 1].Z, f.Route[i].X, f.Route[i].Z);
+            var t = f.Route.FirstOrDefault(r => r.Kind is "target" or "orbit") ?? f.Route[^1];
+            return len <= 2.4 * Geo.Dist(f.Route[0].X, f.Route[0].Z, t.X, t.Z) + 200_000;   // Hin+Rückweg + Detours, kein Mappenrundgang
+        }), "Routenlänge plausibel (kein Mappenrundgang)");
         Check(w.Units.All(u => u.Str is >= 0 and <= 1 && u.Supply is >= 0 and <= 1.0001 && u.Fuel is >= 0 and <= 1.0001), "Verbände im Wertebereich");
         Check(w.Objs.Where(o => o.Kind is OK.Depot or OK.Airbase).All(o => o.Stock >= -0.01 && o.Stock <= o.Cap + 1 && o.Fuel >= -0.01 && o.Fuel <= o.Cap + 1), "Depots im Wertebereich");
         Check(Ev("staging") > 0 && Ev("attacks on axis") + Ev("Local attack") + Ev("calls off the attack") > 0, $"Operationen: {Ev("– staging")} Bereitstellungen, {Ev("attacks on axis")} Angriffe im Schwerpunkt, {Ev("Local attack")} örtliche, {Ev("calls off the attack")} abgesagt, {Ev("stalls")} kommen zum Stehen");
@@ -148,7 +155,7 @@ static class Program
         Check(w.Events.Count(e => e.Kind == "luft") > 20, $"Luftkrieg findet statt ({w.Events.Count(e => e.Kind == "luft")} Luftereignisse)");
         Check(w.Events.Any(e => e.Text.StartsWith("QRA ")), $"Alarmrotten starten ({w.Events.Count(e => e.Text.StartsWith("QRA "))} QRA){(w.Over == "" ? "" : " – " + w.Over)}");
         var hb = w.Objs.First(o => o.Kind == OK.Airbase && o.Side == Side.Blue); var ht = w.Objs.First(o => o.Kind == OK.Airbase && o.Side == Side.Red);
-        var lr = Air.BuildRoute(w, new Flight { Type = "FA-18C_hornet", Task = "Strike" }, hb, new(ht.X, ht.Z), w.Time.AddHours(2), 7000, 0, Air.Grid([new("Test-SAM", ht.X, ht.Z, 30000, 6)]));
+        var lr = Air.BuildRoute(w, new Flight { Type = "FA-18C_hornet", Task = "Strike" }, hb, new(ht.X, ht.Z), w.Time.AddHours(2), 7000, 0, new Air.ThreatGrid(new(hb.X, hb.Z), new(ht.X, ht.Z), [new("Test-SAM", ht.X, ht.Z, 30000, 6)]));
         for (int h = 0; h < 12 && !w.Flights.Any(f => !f.Done && f.Side == Side.Blue && Air.Attack.Contains(f.Task)); h++) Sim.Advance(w, w.Time.AddHours(1));   // nachts ggf. kein Angriff geplant
         var asx = w.Flights.Where(f => !f.Done).Select(f => Air.Assess(w, f)).ToList();
         var k0 = w.Flights.First(f => !f.Done && f.Side == Side.Blue && Air.Attack.Contains(f.Task));
