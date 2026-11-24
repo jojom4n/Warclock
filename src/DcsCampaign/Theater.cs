@@ -218,10 +218,23 @@ public sealed class Theater
     /// Sichere Höhe (m) für Gelände um den Punkt; abgeschnittene Gipfel = höchster Gipfel der Karte (Kaukasus: Elbrus).
     public double Peak(double x, double z, double radius)
     {
+        // Scan every height cell whose center lies within the radius: the true maximum,
+        // independent of sample phase and monotonically growing in the radius (the old
+        // point-sampling grid skipped cells near the radius edge, so Peak(2000) could
+        // disagree with Peak(3000) and built routes sat below the terrain they warned about).
         double m = 0;
-        for (double dx = -radius; dx <= radius; dx += HCell)
-            for (double dz = -radius; dz <= radius; dz += HCell)
-                m = Math.Max(m, Clipped(x + dx, z + dz) ? Map.Top : Height(x + dx, z + dz));
+        var (rf, cf) = Cell(x, z);
+        int r0 = (int)Math.Floor(rf), c0 = (int)Math.Floor(cf);
+        int k = (int)Math.Ceiling(radius / HCell);
+        for (int rr = r0 - k; rr <= r0 + k; rr++)
+            for (int cc = c0 - k; cc <= c0 + k; cc++)
+            {
+                if (rr < 0 || cc < 0 || rr >= HH || cc >= HW) continue;
+                double vx = HX0 - (rr + 0.5) * HCell, vz = HZ0 + (cc + 0.5) * HCell;
+                if ((vx - x) * (vx - x) + (vz - z) * (vz - z) > radius * radius) continue;
+                double v = H[rr * HW + cc];
+                m = Math.Max(m, v > HMax - 30 ? Map.Top : v);
+            }
         return m;
     }
     bool LandAt(double x, double z) => Map.Land is { } l && Geo.ToLL(x, z) is var (la, lo) && l(la, lo);
