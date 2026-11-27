@@ -135,7 +135,7 @@ static class Web
             {
                 var f = Path.GetFullPath(Path.Combine(WebDir, path == "/" ? "index.html" : path.TrimStart('/')));
                 if (!f.StartsWith(WebDir) || !File.Exists(f)) { res.StatusCode = 404; res.Close(); return; }
-                var type = Path.GetExtension(f) switch { ".html" => "text/html; charset=utf-8", ".js" => "text/javascript; charset=utf-8", ".css" => "text/css; charset=utf-8", ".png" => "image/png", ".svg" => "image/svg+xml", _ => "application/octet-stream" };
+                var type = Path.GetExtension(f) switch { ".html" => "text/html; charset=utf-8", ".js" or ".mjs" => "text/javascript; charset=utf-8", ".css" => "text/css; charset=utf-8", ".png" => "image/png", ".svg" => "image/svg+xml", _ => "application/octet-stream" };
                 Send(res, type, File.ReadAllBytes(f));
             }
         }
@@ -403,7 +403,8 @@ static class Web
 
     static object Static() => new
     {
-        W.Map, MapName = W.Th.Map.Name, W.Scen, Setup = W.S.Name,
+        Map = new { W.Th.Map.Lon0, W.Th.Map.FE, W.Th.Map.FN },   // TM-Parameter der Karte (web/geo.js) – theater-agnostisch (auch Auto-Karten)
+        MapName = W.Th.Map.Name, W.Scen, Setup = W.S.Name,
         Setups = Scenario.All.Select(x => new { x.Id, x.Map, MapName = Theater.Def(x.Map).Name, x.Name, x.Text, x.BlueText, x.RedText, Installed = Theater.Installed(x.Map),
             Play = x.Sqns.Select(q => q.Type).Where(Air.Flyable).Distinct(), Cv = x.Cv.Lat != 0, Sqns = x.Sqns.Select(q => new { Side = q.S.ToString(), q.Type, q.Name, q.N }) }),
         Types = Air.Perfs.Where(kv => W.Th.Payloads.GetValueOrDefault(kv.Key)?.Count > 0 || kv.Value.Roles is "AWACS" or "Tanker" or "Transport" || Air.Cabin(kv.Key))   // wählbar: mit Beladungen in DCS (oder ohne Waffen)
