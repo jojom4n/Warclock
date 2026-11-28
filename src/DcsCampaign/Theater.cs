@@ -29,6 +29,7 @@ public sealed class Theater
     public float[] Light = [];
     public byte[] Relief = [];          // PNG für die Weboberfläche
     public byte[] Satellite = [];       // nodesMap.png
+    public byte[] Dark = [];            // PNG für die Weboberfläche (dritte Basemap, dunkel ohne Labels)
     public (double X0, double Z0, double X1, double Z1) SatBox = (-418619.1875, 113728.15625, 26382.5, 943187.0625);
 
     public static string FindDcs()
@@ -90,6 +91,7 @@ public sealed class Theater
         var sb = File.Exists(Path.ChangeExtension(sat, ".lua")) ? Nums(File.ReadAllText(Path.ChangeExtension(sat, ".lua"))) : [];
         if (sb.Length >= 4) t.SatBox = (sb[0], sb[1], sb[2], sb[3]);         // minX, minZ, maxX, maxZ
         t.Relief = t.MakeRelief();
+        t.Dark = t.MakeDark();
         lock (Cache) Cache[map] = t;
         return t;
     }
@@ -256,6 +258,33 @@ public sealed class Theater
                 bool sea = h < 0.5 && !LandAt(HX0 - (r + 0.5) * HCell, HZ0 + (c + 0.5) * HCell);
                 (double R, double G, double B) col = sea ? (38, 72, 104)
                     : h < 200 ? (112, 140, 92) : h < 600 ? (134, 150, 98) : h < 1200 ? (150, 140, 104) : h < 2000 ? (140, 122, 100) : h < 2600 ? (160, 150, 142) : (226, 228, 232);
+                if (!sea) col = (col.R * shade, col.G * shade, col.B * shade);
+                int o = r * data.Stride + c * 4;
+                px[o] = (byte)Math.Clamp(col.B, 0, 255); px[o + 1] = (byte)Math.Clamp(col.G, 0, 255); px[o + 2] = (byte)Math.Clamp(col.R, 0, 255); px[o + 3] = 255;
+            }
+        Marshal.Copy(px, 0, data.Scan0, px.Length);
+        bmp.UnlockBits(data);
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    /// Dunkle Basemap „DCS Dark“: gleicher Loop und gleiches Shading wie MakeRelief, dunkle Palette
+    /// ohne Labels (dritte Basemap, no-distraction). Pixel = 512 m, Zeile 0 = Norden.
+    byte[] MakeDark()
+    {
+        using var bmp = new Bitmap(HW, HH, PixelFormat.Format32bppArgb);
+        var data = bmp.LockBits(new Rectangle(0, 0, HW, HH), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        var px = new byte[data.Stride * HH];
+        for (int r = 0; r < HH; r++)
+            for (int c = 0; c < HW; c++)
+            {
+                double h = H[r * HW + c];
+                double hw = c > 0 ? H[r * HW + c - 1] : h, hn = r > 0 ? H[(r - 1) * HW + c] : h;
+                double shade = Math.Clamp(1 + ((h - hw) + (h - hn)) / 140.0, 0.45, 1.35);
+                bool sea = h < 0.5 && !LandAt(HX0 - (r + 0.5) * HCell, HZ0 + (c + 0.5) * HCell);
+                (double R, double G, double B) col = sea ? (11, 14, 19)
+                    : h < 200 ? (22, 26, 34) : h < 600 ? (27, 32, 42) : h < 1200 ? (33, 38, 50) : h < 2000 ? (40, 44, 58) : h < 2600 ? (47, 51, 65) : (60, 64, 78);
                 if (!sea) col = (col.R * shade, col.G * shade, col.B * shade);
                 int o = r * data.Stride + c * 4;
                 px[o] = (byte)Math.Clamp(col.B, 0, 255); px[o + 1] = (byte)Math.Clamp(col.G, 0, 255); px[o + 2] = (byte)Math.Clamp(col.R, 0, 255); px[o + 3] = 255;

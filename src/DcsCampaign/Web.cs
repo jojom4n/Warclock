@@ -131,6 +131,7 @@ static class Web
             }
             else if (path == "/bg/relief.png") Send(res, "image/png", W.Th.Relief);
             else if (path == "/bg/sat.png") Send(res, "image/png", W.Th.Satellite);
+            else if (path == "/bg/dark.png") Send(res, "image/png", W.Th.Dark);
             else
             {
                 var f = Path.GetFullPath(Path.Combine(WebDir, path == "/" ? "index.html" : path.TrimStart('/')));
