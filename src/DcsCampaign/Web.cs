@@ -31,10 +31,17 @@ static class Web
         try { http.Start(); }
         catch (HttpListenerException)
         {
-            try       // läuft schon? Dann nur Oberfläche öffnen. Sonst gehört der Port einem fremden Programm.
+            try       // läuft schon? Gleiche Version: nur Oberfläche öffnen. Ältere Version: keine Übernahme (veraltete Web-UI).
             {
                 using var hc = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                if (hc.GetStringAsync($"http://localhost:{port}/api/static").Result.Contains("\"Speeds\"")) { Open(port); return 0; }
+                var staticJson = hc.GetStringAsync($"http://localhost:{port}/api/static").Result;
+                if (staticJson.Contains("\"Lon0\"")) { Open(port); return 0; }
+                if (staticJson.Contains("\"Speeds\""))
+                {
+                    Console.WriteLine($"An older Warclock instance is still running on port {port} and would serve an outdated UI. Close its console window and start Warclock again.");
+                    Console.ReadLine();
+                    return 1;
+                }
             }
             catch { }
             Console.WriteLine($"Port {port} is in use by another program – Warclock cannot start. Press Enter to close.");

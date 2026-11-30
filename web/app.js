@@ -74,7 +74,10 @@ async function api(p, body) {
   return t ? JSON.parse(t) : null;
 }
 async function run(f) { try { await f(); } catch (e) { toast(e.message); } await load(); }
-function toast(m, ok) { const t = $('#toast'); t.textContent = m; t.className = ok ? 'ok' : ''; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, ok ? 3500 : 7000); }
+function toast(m, ok, sticky) { const t = $('#toast'); t.textContent = m; t.className = ok ? 'ok' : ''; t.hidden = false; clearTimeout(toast.h); if (!sticky) toast.h = setTimeout(() => t.hidden = true, ok ? 3500 : 7000); }
+/// Fataler Fehler bleibt sichtbar (schwarzer Bildschirm ohne Meldung wäre schlimmer): ungefangene Exceptions + Rejections
+addEventListener('error', e => { if (e.error) toast('Error: ' + e.error.message + (e.error.stack ? ' · ' + e.error.stack.split('\n')[1].replace(/^\s*at\s+/, '') : ''), false, true); });
+addEventListener('unhandledrejection', e => { const r = e.reason, s = r?.stack?.split('\n')[1]?.replace(/^\s*at\s+/, ''); toast('Error: ' + (r?.message || r) + (s ? ' · ' + s : ''), false, true); });
 function dlg(h) { const d = $('#dlg'); d.innerHTML = `<div class="card">${h}</div>`; d.hidden = false; }
 const dlgClose = () => { $('#dlg').hidden = true; };
 /// Mitspieler: Name + Code des Hosts (steht im Einladungslink)
@@ -176,10 +179,11 @@ const esriTile = (lat, lon, z) => TILES.replace('{z}', z).replace('{y}', Math.fl
 function basemap() {
   if (!map) return;
   const online = lay.bm === 'sat' && netOn;
-  map.setLayoutProperty('sat-tiles', 'visibility', online ? 'visible' : 'none');
-  map.setLayoutProperty('sat-img', 'visibility', lay.bm === 'sat' && !netOn ? 'visible' : 'none');
-  map.setLayoutProperty('dark-img', 'visibility', lay.bm === 'dark' ? 'visible' : 'none');
-  map.setLayoutProperty('relief-img', 'visibility', lay.bm === 'relief' ? 'visible' : 'none');
+  const vis2 = (id, v) => { if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', v); };   // Layer fehlt (Bild 404): nicht werfen
+  vis2('sat-tiles', online ? 'visible' : 'none');
+  vis2('sat-img', lay.bm === 'sat' && !netOn ? 'visible' : 'none');
+  vis2('dark-img', lay.bm === 'dark' ? 'visible' : 'none');
+  vis2('relief-img', lay.bm === 'relief' ? 'visible' : 'none');
   const a = $('#attr'); a.hidden = !online; a.textContent = ATTR;
 }
 async function probe() {   // Esri erreichbar? (Startup, Wiederversuch nach 'online')
@@ -1491,13 +1495,15 @@ async function loadImg(src, filter) {
   if (!Object.keys(st.wins).length) st.wins = { flug: { open: true }, ato: { open: true } };
   lay.bm ??= lay.sat ? 'sat' : 'relief'; delete lay.sat;                        // alte Saves: Checkbox Satellite → Basemap
   const webgl2 = !!document.createElement('canvas').getContext('webgl2');
-  if (!webgl2) toast('WebGL2 not available – the basemap will not display');
+  if (!webgl2) toast('WebGL2 not available – the basemap will not display', false, true);
   for (;;) {                                                              // App startet noch (oder wird gerade aktualisiert): weiter versuchen
     try { S = await api('static'); break; }
     catch { if (!$('#dlg [data-jn]')) toast('No connection – is DcsCampaign.exe running?'); await new Promise(ok => setTimeout(ok, 1500)); }
   }
   $('#toast').hidden = true;
-  if (webgl2) {
+  const oldServer = typeof S.Map !== 'object';                       // ältere Instanz (vor MapLibre): keine TM-Parameter
+  if (oldServer) toast('An older Warclock instance is still running and serves this page – close its console window and start Warclock again', false, true);
+  if (webgl2 && !oldServer) {
     // Relief: Seekennzeichnung (Gebiet/Front) + lokale Basemap · Satellite: abgedunkelt · Dark: wie generiert (DCS)
     const reliefImg = await loadImg('/bg/relief.png');
     if (reliefImg) {
@@ -1531,10 +1537,10 @@ async function loadImg(src, filter) {
       maxBounds: [[bw - dx, bs - dy], [be + dx, bn + dy]],
       attributionControl: false,                                             // #attr führen wir selbst
     });
-    await new Promise(ok => map.once('load', ok));
+    map.on('error', onMapError);                                             // vor dem Load: Init-Fehler zählen mit
+    await new Promise((ok, fail) => { const t = setTimeout(() => fail(new Error('basemap did not initialize – F12 → Console')), 10000); map.once('load', () => { clearTimeout(t); ok(); }); });
     basemap();
     fit();
-    map.on('error', onMapError);
     bindMap();
     addEventListener('online', () => { clearTimeout(probe.h); probe.h = setTimeout(probe, 1500); });
     probe();
