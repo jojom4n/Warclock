@@ -12,6 +12,9 @@ const TASKC = { CAP: '#5d9bff', Sweep: '#5d9bff', Escort: '#8fbaff', SEAD: '#c08
 const KIND = { Airbase: 'Airbase', Depot: 'Depot', Factory: 'Factory', Port: 'Port', Bridge: 'Bridge', Ewr: 'EW radar', Sam: 'SAM site', Cp: 'Command post', Tel: 'Missile launcher' };
 const UKIND = { Armor: 'Armor', Mech: 'Mech. infantry', Motor: 'Mot. infantry', Art: 'Artillery', Shorad: 'SHORAD' };
 const WPK = { start: 'Takeoff', nav: 'Waypoint', push: 'Push', ip: 'IP', target: 'Target', egress: 'Egress', orbit: 'Station', orbit2: 'Station end', land: 'Landing' };
+// F-14A/B without GPS: the INS only knows the first 3 numbered route points + NTP DP/IP/ST/HA + home
+const F14INS = ['F-14B', 'F-14A-135-GR', 'F-14A-135-GR-Early', 'F-14A-95-GR'];
+const wpk = (type, k) => (F14INS.includes(type) && { push: 'DP', ip: 'IP', target: 'ST', egress: 'HA' }[k]) || WPK[k] || k;
 const TYP = { MOSCOW: 'Slava cruiser', REZKY: 'Krivak frigate', ALBATROS: 'Grisha corvette', TICONDEROG: 'Ticonderoga cruiser', PERRY: 'Perry frigate', MOLNIYA: 'Tarantul missile boat', 'FA-18C_hornet': 'F/A-18C', 'F-15ESE': 'F-15E', 'F-16C_50': 'F-16C', 'A-10C_2': 'A-10C II', AV8BNA: 'AV-8B', 'M-2000C': 'Mirage 2000C', 'Mirage-F1EE': 'Mirage F1EE', 'Mirage-F1CE': 'Mirage F1CE', 'Mirage-F1M-EE': 'Mirage F1M', 'MiG-21Bis': 'MiG-21bis', AJS37: 'AJS-37 Viggen',
   'F-4E-45MC': 'F-4E Phantom II', 'Ka-50_3': 'Ka-50 III', SA342M: 'Gazelle M', SA342L: 'Gazelle L', SA342Mistral: 'Gazelle Mistral', SA342Minigun: 'Gazelle Minigun', OH58D: 'OH-58D', 'CH-47Fbl1': 'CH-47F', 'F-86F Sabre': 'F-86F', 'MiG-29 Fulcrum': 'MiG-29 (FC)', 'F-14A-135-GR': 'F-14A Late', 'F-14A-135-GR-Early': 'F-14A Early', 'F-14A-95-GR': 'F-14A Export', 'F-14B': 'F-14B', 'F-14BU': 'F-14B(U)', 'MiG-29G': 'MiG-29G', 'F-5E-3': 'F-5E', 'AH-64D_BLK_II': 'AH-64D', KC135MPRS: 'KC-135 MPRS', 'KC-135': 'KC-135' };
 const SKILL = ['Average', 'Good', 'High', 'Excellent'];
@@ -317,7 +320,12 @@ function threats(g) {
     if (enemy && name && R > 34) label(name, X - 14, Y - R + 13, 'thr');
   };
   for (const o of W.Objs)
-    if (o.Kind === 'Sam' && o.Health > 0.3 && o.Missiles !== 0 && alt < o.MaxAlt) ring(o.X, o.Z, o.Range * (alt < 1500 ? 0.45 : 1), !own(o), o.Sys);
+    if (o.Kind === 'Sam' && o.Health > 0.3 && o.Missiles !== 0) {
+      // Engagement range at the layer altitude: IR = flat band, radar = linear MinRange..Range over MinAlt..MaxAlt (effective range, ECE-495)
+      const R = o.IsIR ? (alt >= o.MinAlt && alt <= o.MaxAlt ? o.Range : 0)
+        : (alt > o.MaxAlt || alt < o.MinAlt ? 0 : o.Range <= o.MinRange ? o.Range : o.MinRange + (o.Range - o.MinRange) * (alt - o.MinAlt) / (o.MaxAlt - o.MinAlt));
+      if (R > 0) ring(o.X, o.Z, R, !own(o), o.Sys);
+    }
   if (alt < 3800) for (const u of W.Units) if (u.Kind === 'Shorad' && !own(u)) ring(u.X, u.Z, 9000, true, '');
   for (const c of W.Convoys) if (c.Navy && c.Range) ring(c.X, c.Z, c.Range, !own(c), c.What);
 }
@@ -514,15 +522,27 @@ function routes(g) {
     if (!r.length) continue;
     g.globalAlpha = lvl === 2 ? 0.95 : 0.5; g.strokeStyle = TASKC[f.Task] || '#ddd'; g.lineWidth = lvl === 2 ? 2.2 : 1.3; g.lineJoin = 'round';
     g.beginPath(); r.forEach((p, i) => i ? g.lineTo(px(p.Z), py(p.X)) : g.moveTo(px(p.Z), py(p.X))); g.stroke();
-    if (lvl === 2) r.forEach((p, i) => {
-      const x = px(p.Z), y = py(p.X), big = f === ed && i > 0 && i < r.length - 1;
-      g.beginPath();
-      if (p.Kind === 'target') g.rect(x - 6, y - 6, 12, 12);
-      else if (p.Kind === 'ip') { g.moveTo(x, y - 7); g.lineTo(x + 6.5, y + 5); g.lineTo(x - 6.5, y + 5); g.closePath(); }
-      else g.arc(x, y, big ? 6 : 4, 0, 7);
-      g.fillStyle = C.bg; g.fill(); g.lineWidth = 1.6; g.stroke();
-      if (i > 0 && i < r.length - 1) label(String(i), x + 8, y + 4, 'wp');
-    });
+    if (lvl === 2) {
+      const placed = [];
+      const fo = g.font; g.font = '600 10px ' + MONO;
+      r.forEach((p, i) => {
+        const x = px(p.Z), y = py(p.X), big = f === ed && i > 0 && i < r.length - 1;
+        g.beginPath();
+        if (p.Kind === 'target') g.rect(x - 6, y - 6, 12, 12);
+        else if (p.Kind === 'ip') { g.moveTo(x, y - 7); g.lineTo(x + 6.5, y + 5); g.lineTo(x - 6.5, y + 5); g.closePath(); }
+        else g.arc(x, y, big ? 6 : 4, 0, 7);
+        g.fillStyle = C.bg; g.fill(); g.lineWidth = 1.6; g.stroke();
+        if (i > 0 && i < r.length - 1) {
+          // Waypoint number: never overlap another label (first free of 4 offsets)
+          const w = g.measureText(String(i)).width + 4, offs = [[8, 4], [-w - 8, 4], [8, 18], [-w - 8, -6]];
+          let o = offs[0];
+          for (const c of offs) if (!placed.some(d => x + c[0] - 2 < d[2] && x + c[0] + w + 2 > d[0] && y + c[1] - 11 < d[3] && y + c[1] + 3 > d[1])) { o = c; break; }
+          placed.push([x + o[0] - 2, y + o[1] - 11, x + o[0] + w + 2, y + o[1] + 3]);
+          label(String(i), x + o[0], y + o[1], 'wp');
+        }
+      });
+      g.font = fo;
+    }
     g.globalAlpha = 1;
   }
 }
@@ -1095,18 +1115,17 @@ function card(f) {
       + `<span>TOT</span><span><input type="time" data-chg="tot" value="${hm(f.Tot)}"> <span class="dim">times are recalculated</span></span>`
       + `<span>Crew</span><span>${crewSeg(f)} <button class="ib" data-act="crewn" data-v="-1" title="one aircraft fewer – it stays with the squadron" ${f.N > 1 ? '' : 'disabled'}>−</button><button class="ib" data-act="crewn" data-v="1" title="one more aircraft from the squadron">+</button></span></div>`;
   }
-  h += '<h2>Waypoints</h2><table class="wpt"><tr><th>#</th><th>Point</th><th>Time</th><th>Alt ft</th><th>Speed kt</th><th></th></tr>';
+  h += '<h2>Waypoints</h2><table class="wpt"><tr><th>#</th><th>Point</th><th>Time</th><th>Alt ft MSL</th><th>Speed kt</th><th></th></tr>';
   r.forEach((p, i) => {
-    const mid = i > 0 && i < r.length - 1, kind = WPK[p.Kind] || p.Kind;
+    const mid = i > 0 && i < r.length - 1, kind = wpk(f.Type, p.Kind);
     const add = plan && i < r.length - 1 ? `<button class="ib" data-act="wpadd" data-i="${i}" title="insert a waypoint after ${i} (middle of the leg – then drag it on the map)">+</button>` : '';
-    h += `<tr><td>${i}</td><td>${plan && mid ? `<input data-chg="wpname" data-i="${i}" maxlength="12" value="${esc(p.Name)}" placeholder="${esc(kind)}" style="width:96px">${p.Kind !== 'nav' ? ` <span class="dim">${kind}</span>` : ''}`
-        : `${esc(p.Name || kind)}${p.Name && p.Kind !== 'nav' && kind !== p.Name ? ` <span class="dim">${kind}</span>` : ''}`}</td><td class="mono">${hm(p.T)}</td>`
+    h += `<tr><td>${i}</td><td>${esc(p.Name || kind)}${p.Name && p.Kind !== 'nav' && kind !== p.Name ? ` <span class="dim">${kind}</span>` : ''}</td><td class="mono">${hm(p.T)}</td>`
       + (plan && mid ? `<td><input type="number" step="500" data-chg="wpalt" data-i="${i}" value="${Math.round(p.Alt / FT / 100) * 100}"></td><td><input type="number" step="10" data-chg="wpspd" data-i="${i}" value="${Math.round(p.Spd / KT)}"></td>`
         + `<td>${['target', 'orbit', 'orbit2'].includes(p.Kind) ? '' : `<button class="ib" data-act="wpdel" data-i="${i}" title="delete waypoint">✕</button>`}${add}</td>`
         : `<td class="mono">${mid ? Math.round(p.Alt / FT / 100) * 100 : ''}</td><td class="mono">${mid ? Math.round(p.Spd / KT) : ''}</td><td>${add}</td>`) + '</tr>';
   });
   h += '</table>';
-  if (plan) { h += '<p class="note">+ inserts a waypoint, ✕ deletes it; name, altitude and speed are editable here. Map: drag waypoints · Alt+click on the route = insert · right-click = delete. TOT stays, the takeoff time moves.</p>'; check(f); }
+  if (plan) { h += '<p class="note">+ inserts a waypoint, ✕ deletes it; altitude and speed are editable here (names are fixed by the nav system). Map: drag waypoints · Alt+click on the route = insert · right-click = delete. TOT stays, the takeoff time moves.</p>'; check(f); }
   if (assess.id === f.Id && assess.lines.length) h += '<h2>Check</h2>' + assess.lines.map(l => `<div class="msg ${l.startsWith('⚠') ? 'warn' : ''}">${esc(l)}</div>`).join('');
   return h;
 }
@@ -1381,7 +1400,6 @@ const CHG = {
   comm: (v, d) => { const [r, i] = d.c.split('-').map(Number), c = W.Plan.Comm[r - 1][i - 1], x = { F: c.F, N: c.N }; x[d.f] = d.f === 'F' ? +v : v; run(() => api('kit', { Type: W.pf.Type, Comm: { [d.c]: x } })); },
   tot: v => v && run(() => flt({ Tot: totIso(v) })),
   wpalt: (v, d) => editWp(+d.i, p => p.Alt = +v * FT),
-  wpname: (v, d) => editWp(+d.i, p => p.Name = v.trim().slice(0, 12)),
   wpspd: (v, d) => editWp(+d.i, p => p.Spd = +v * KT),
   ptask: v => { form.task = v; form.sqn = ''; put($('#info'), '<button class="ib" data-act="unsel" title="Clear selection (Esc)">✕</button>' + INFO[sel.t](item(sel)), true); },
   psqn: v => { form.sqn = v; },

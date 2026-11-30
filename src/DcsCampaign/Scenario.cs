@@ -302,21 +302,56 @@ static class Scenario
         ["Convoy-BL"] = ["M 818", "M 818", "M978 HEMTT Tanker", "M 818", "Hummer"],
     };
 
-    /// SAM-Systeme: Name, Reichweite km, max. Höhe m, Raketen, Teile (Typ, Anzahl)
-    public static readonly Dictionary<string, (double Km, double Alt, int Missiles, (string T, int N)[] Parts)> Sams = new()
+    /// SAM catalog: min/max range (km), engagement band (m), IR seeker, lethality — single source of truth for planning and display.
+    /// Source: user's "DCS World — SAM & IADS Quick Reference" (FIX_ROUTES_SAM_ALT_PLAN.md, section 2).
+    public static readonly Dictionary<string, (double MinKm, double MaxKm, double MinAlt, double MaxAlt, bool IR, int Leth)> Specs = new()
     {
-        ["SA-10"] = (75, 27000, 16, [("S-300PS 64H6E sr", 1), ("S-300PS 40B6MD sr", 1), ("S-300PS 40B6M tr", 1), ("S-300PS 54K6 cp", 1), ("S-300PS 5P85C ln", 2), ("S-300PS 5P85D ln", 2)]),
-        ["SA-11"] = (35, 22000, 12, [("SA-11 Buk SR 9S18M1", 1), ("SA-11 Buk CC 9S470M1", 1), ("SA-11 Buk LN 9A310M1", 3)]),
-        ["SA-6"] = (24, 12000, 9, [("Kub 1S91 str", 1), ("Kub 2P25 ln", 3)]),
-        ["SA-2"] = (40, 25000, 6, [("p-19 s-125 sr", 1), ("SNR_75V", 1), ("S_75M_Volhov", 6)]),
-        ["SA-15"] = (12, 6000, 16, [("Tor 9A331", 2)]),
-        ["Patriot"] = (100, 24000, 16, [("Patriot str", 1), ("Patriot ECS", 1), ("Patriot cp", 1), ("Patriot EPP", 1), ("Patriot AMG", 1), ("Patriot ln", 4)]),
-        ["Hawk"] = (40, 14000, 9, [("Hawk sr", 1), ("Hawk tr", 1), ("Hawk pcp", 1), ("Hawk cwar", 1), ("Hawk ln", 3)]),
-        ["NASAMS"] = (25, 15000, 12, [("NASAMS_Radar_MPQ64F1", 1), ("NASAMS_Command_Post", 1), ("NASAMS_LN_C", 2)]),
-        ["EWR-RU"] = (0, 0, 0, [("1L13 EWR", 1)]),
-        ["EWR-RU2"] = (0, 0, 0, [("55G6 EWR", 1)]),
-        ["EWR-BL"] = (0, 0, 0, [("FPS-117", 1), ("FPS-117 ECS", 1)]),
-        ["Scud"] = (0, 0, 0, [("Scud_B", 2)]), ["MLRS"] = (0, 0, 0, [("MLRS", 2)]),   // Raketenwerfer (OK.Tel)
+        ["SA-2"] = (7.0, 42.6, 91, 25000, false, 8),
+        ["SA-3"] = (2.6, 24.9, 214, 20000, false, 4),
+        ["SA-5"] = (7.4, 240.8, 305, 29900, false, 9),
+        ["SA-6"] = (0.9, 35.6, 30, 10058, false, 4),
+        ["SA-10"] = (5.6, 120.4, 15, 45720, false, 8),   // 65 NM firing range (conservative read of the table)
+        ["SA-11"] = (3.7, 35.6, 18, 25000, false, 6),
+        ["IRIS-T SLM"] = (1.9, 38.9, 30, 19800, false, 4),
+        ["Patriot"] = (3.0, 159.3, 61, 24384, false, 9),
+        ["Hawk"] = (1.9, 47.4, 137, 13716, false, 5),
+        ["NASAMS"] = (1.9, 14.8, 30, 12200, false, 4),
+        ["SA-8"] = (1.5, 13.9, 15, 6401, false, 3),
+        ["SA-9"] = (0.7, 4.6, 30, 3658, true, 2),
+        ["SA-13"] = (0.7, 5.2, 23, 4572, true, 2),
+        ["SA-15"] = (1.5, 12.0, 18, 7925, false, 2),
+        ["SA-19"] = (0.2, 7.4, 0, 4877, false, 2),
+        ["SA-22"] = (1.1, 20.0, 0, 14935, false, 3),
+        ["Rapier"] = (0.7, 8.5, 15, 2990, false, 2),
+        ["Roland"] = (0.9, 6.3, 9, 5940, false, 2),
+        ["Chaparral"] = (0.2, 5.6, 46, 2900, false, 1),
+        ["Avenger"] = (0.2, 6.9, 0, 3350, false, 2),
+        ["Linebacker"] = (0.2, 3.7, 0, 3350, false, 2),
+        ["SA-N-6"] = (5.6, 88.9, 24, 27430, false, 8),
+        ["SA-N-4"] = (1.5, 14.8, 9, 4877, false, 2),
+        ["SA-N-5"] = (0.6, 5.6, 9, 3505, true, 2),
+        ["SM-2"] = (3.7, 129.6, 30, 24380, false, 8),
+        ["SeaSparrow"] = (1.5, 46.3, 15, 15240, false, 4),
+        ["RAM"] = (0.6, 9.3, 6, 6095, false, 2),
+        ["Sea Wolf"] = (0.9, 55.6, 15, 18290, false, 4),
+    };
+    public static int Leth(string sys) => Specs.TryGetValue(sys, out var s) ? s.Leth : 2;
+
+    /// SAM-Systeme: Raketen, Teile (Typ, Anzahl). Reichweite/Höhe aus Specs.
+    public static readonly Dictionary<string, (int Missiles, (string T, int N)[] Parts)> Sams = new()
+    {
+        ["SA-10"] = (16, [("S-300PS 64H6E sr", 1), ("S-300PS 40B6MD sr", 1), ("S-300PS 40B6M tr", 1), ("S-300PS 54K6 cp", 1), ("S-300PS 5P85C ln", 2), ("S-300PS 5P85D ln", 2)]),
+        ["SA-11"] = (12, [("SA-11 Buk SR 9S18M1", 1), ("SA-11 Buk CC 9S470M1", 1), ("SA-11 Buk LN 9A310M1", 3)]),
+        ["SA-6"] = (9, [("Kub 1S91 str", 1), ("Kub 2P25 ln", 3)]),
+        ["SA-2"] = (6, [("p-19 s-125 sr", 1), ("SNR_75V", 1), ("S_75M_Volhov", 6)]),
+        ["SA-15"] = (16, [("Tor 9A331", 2)]),
+        ["Patriot"] = (16, [("Patriot str", 1), ("Patriot ECS", 1), ("Patriot cp", 1), ("Patriot EPP", 1), ("Patriot AMG", 1), ("Patriot ln", 4)]),
+        ["Hawk"] = (9, [("Hawk sr", 1), ("Hawk tr", 1), ("Hawk pcp", 1), ("Hawk cwar", 1), ("Hawk ln", 3)]),
+        ["NASAMS"] = (12, [("NASAMS_Radar_MPQ64F1", 1), ("NASAMS_Command_Post", 1), ("NASAMS_LN_C", 2)]),
+        ["EWR-RU"] = (0, [("1L13 EWR", 1)]),
+        ["EWR-RU2"] = (0, [("55G6 EWR", 1)]),
+        ["EWR-BL"] = (0, [("FPS-117", 1), ("FPS-117 ECS", 1)]),
+        ["Scud"] = (0, [("Scud_B", 2)]), ["MLRS"] = (0, [("MLRS", 2)]),   // Raketenwerfer (OK.Tel)
     };
 
     /// Teile der Ziele (wie die Features in BMS): Name, Gewicht am Gesamtzustand, Gebäude in DCS. Reihenfolge = Reihenfolge der Instandsetzung.
@@ -640,7 +675,9 @@ static class Scenario
             var t = Town(w, at);
             var (x, z) = Near(w, t.X, t.Z, 6000);
             var sam = Sams[sys];
-            w.Objs.Add(new Obj { Id = w.NewId(), Kind = OK.Sam, Name = name, Side = s, X = x, Z = z, Node = t.Id, Value = 1, Sys = sys, Decoy = true, Range = sam.Km * 1000, MaxAlt = sam.Alt, Missiles = sam.Missiles });
+            var o = new Obj { Id = w.NewId(), Kind = OK.Sam, Name = name, Side = s, X = x, Z = z, Node = t.Id, Value = 1, Sys = sys, Decoy = true, Missiles = sam.Missiles };
+            if (Specs.TryGetValue(sys, out var sp)) { o.Range = sp.MaxKm * 1000; o.MinRange = sp.MinKm * 1000; o.MaxAlt = sp.MaxAlt; o.MinAlt = sp.MinAlt; o.IsIR = sp.IR; }
+            w.Objs.Add(o);
         }
     }
 
@@ -707,7 +744,9 @@ static class Scenario
             var o = new Obj { Id = w.NewId(), Kind = k, Name = name, Side = s, X = x, Z = z, Node = t?.Id ?? -1, Value = value, Sys = sys };
             if (k == OK.Depot) { o.Cap = name.StartsWith("Army") ? 4000 : 2000; o.Stock = o.Fuel = o.Cap * 0.6; }
             if (k == OK.Factory) o.Output = FactoryOutput;
-            if (Sams.TryGetValue(sys, out var sam)) { o.Range = k == OK.Ewr ? 250000 : sam.Km * 1000; o.MaxAlt = k == OK.Ewr ? 30000 : sam.Alt; o.Missiles = sam.Missiles; }
+            if (Sams.TryGetValue(sys, out var sam)) o.Missiles = sam.Missiles;
+            if (k == OK.Ewr) { o.Range = 250000; o.MaxAlt = 30000; }
+            else if (k == OK.Sam && Specs.TryGetValue(sys, out var sp)) { o.Range = sp.MaxKm * 1000; o.MinRange = sp.MinKm * 1000; o.MaxAlt = sp.MaxAlt; o.MinAlt = sp.MinAlt; o.IsIR = sp.IR; }
             w.Objs.Add(o);
         }
         foreach (var (name, lat, lon) in w.S.Bridges)

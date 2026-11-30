@@ -155,7 +155,7 @@ static class Program
         Check(w.Events.Count(e => e.Kind == "luft") > 20, $"Luftkrieg findet statt ({w.Events.Count(e => e.Kind == "luft")} Luftereignisse)");
         Check(w.Events.Any(e => e.Text.StartsWith("QRA ")), $"Alarmrotten starten ({w.Events.Count(e => e.Text.StartsWith("QRA "))} QRA){(w.Over == "" ? "" : " – " + w.Over)}");
         var hb = w.Objs.First(o => o.Kind == OK.Airbase && o.Side == Side.Blue); var ht = w.Objs.First(o => o.Kind == OK.Airbase && o.Side == Side.Red);
-        var lr = Air.BuildRoute(w, new Flight { Type = "FA-18C_hornet", Task = "Strike" }, hb, new(ht.X, ht.Z), w.Time.AddHours(2), 7000, 0, new Air.ThreatGrid(new(hb.X, hb.Z), new(ht.X, ht.Z), [new("Test-SAM", ht.X, ht.Z, 30000, 6)]));
+        var lr = Air.BuildRoute(w, new Flight { Type = "FA-18C_hornet", Task = "Strike" }, hb, new(ht.X, ht.Z), w.Time.AddHours(2), 7000, 0, new Air.ThreatGrid(new(hb.X, hb.Z), new(ht.X, ht.Z), [new("Test-SAM", ht.X, ht.Z, 30000, 6)], Air.Plans(w, hb, new(ht.X, ht.Z), 7000, "FA-18C_hornet"), w.Th));
         for (int h = 0; h < 12 && !w.Flights.Any(f => !f.Done && f.Side == Side.Blue && Air.Attack.Contains(f.Task)); h++) Sim.Advance(w, w.Time.AddHours(1));   // nachts ggf. kein Angriff geplant
         var asx = w.Flights.Where(f => !f.Done).Select(f => Air.Assess(w, f)).ToList();
         var k0 = w.Flights.First(f => !f.Done && f.Side == Side.Blue && Air.Attack.Contains(f.Task));
@@ -163,8 +163,8 @@ static class Program
         var kl = new Flight { Id = -1, Pkg = -1, Side = Side.Blue, Type = "Kurzstrecke", Task = k0.Task, Callsign = "Klon 1", Route = k0.Route };
         w.Flights.Add(kl); var ka = Air.Assess(w, kl); w.Flights.Remove(kl);
         Check(ka.Any(s => s.StartsWith("⚠ Conflict") && s.Contains(k0.Callsign)) && ka[0].StartsWith("⚠ Fuel"), $"Routenprüfung: {ka[0]} · {ka[1]}");
-        Check(lr.First(r => r.Kind == "target").Alt < 3000 && lr.Max(r => r.Alt) >= 7000 && asx.All(a => a.Any(s => s.Contains("onflict"))),
-            $"Routen: Ziel im SAM-Schirm im Tiefflug ({lr.First(r => r.Kind == "target").Alt:0} m), {asx.Count(a => a.Any(s => s.StartsWith("⚠ Conflict")))} von {asx.Count} Flügen mit Konflikthinweis, {asx.Count(a => a.Any(s => s.Contains("TACAN")))} mit Tankerhinweis");
+        Check(lr.First(r => r.Kind == "target").Alt >= 6900 && lr.Max(r => r.Alt) >= 7000 && asx.All(a => a.Any(s => s.Contains("onflict"))),
+            $"Routen: Ziel auf der Planquote ({lr.First(r => r.Kind == "target").Alt:0} m), {asx.Count(a => a.Any(s => s.StartsWith("⚠ Conflict")))} von {asx.Count} Flügen mit Konflikthinweis, {asx.Count(a => a.Any(s => s.Contains("TACAN")))} mit Tankerhinweis");
         int Ev(string s) => w.Events.Count(e => e.Text.Contains(s));
         Check(Ev("Weather front") > 0, $"Wetterfronten ziehen durch ({Ev("Weather front")}×, jetzt {w.Wx.FrontKm:0} km westlich, {w.Wx.FrontKmh:0} km/h)");
         Check(Ev("Commander") > 0 && Ev("relocates") > 0 && Ev("goes dark") + Ev("reported position") > 0, $"Lage reagiert: {Ev("Commander")} Phasenwechsel, {Ev("relocates")} SAM-Stellungswechsel, {Ev("reported position")} Angriffe ins Leere, {Ev("goes dark")}× SAM dunkel vor SEAD");

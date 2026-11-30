@@ -168,25 +168,47 @@ static class Air
     // ---------- Bedrohungskarte und Routen ----------
 
     const double GC = 8000;
-    static double Leth(string sys) => sys switch { "SA-10" or "Patriot" => 8, "SA-11" => 6, "Hawk" => 5, "SA-6" or "NASAMS" => 4, _ => 2 };
 
-    public record Threat(string Name, double X, double Z, double R, double Leth);
+    public record Threat(string Name, double X, double Z, double R, double Leth, double MinR = 0, bool IR = false, double MaxR = 0, double MinAlt = 0, double MaxAlt = 0)
+    {
+        /// Effective engagement range at an altitude: IR = flat band, radar = linear MinR..MaxR across MinAlt..MaxAlt (ECE-495 effective range), no band data = constant R.
+        public double RangeAt(double alt)
+        {
+            if (MaxR <= 0) return R;
+            if (alt > MaxAlt || alt < MinAlt) return 0;
+            if (IR || MaxR <= MinR) return R;
+            return MinR + (MaxR - MinR) * (alt - MinAlt) / (MaxAlt - MinAlt);
+        }
+    }
 
     /// Wo eine Seite ein Objekt vermutet: eigenes = wahr, feindliches = letzte Sichtung (SAMs ziehen um).
     public static P Seen(World w, Side s, Obj o) => o.Side != s && w.Intel(s).TryGetValue($"O{o.Id}", out var k) ? new(k.X, k.Z) : new(o.X, o.Z);
 
-    /// Bekannte gegnerische Flugabwehr, die eine Seite auf dieser Höhe fürchten muss.
-    public static List<Threat> Threats(World w, Side s, double alt)
+    /// Bekannte gegnerische Flugabwehr einer Seite: Voll liste mit Engage-Bändern (R = Nennwert bei 3.000 m).
+    public static List<Threat> Threats(World w, Side s)
     {
         var know = w.Intel(s);
         var l = new List<Threat>();
         foreach (var o in w.Objs.Where(o => o.Side == s.Enemy() && o.Kind == OK.Sam && o.Health > 0.3 && o.Missiles > 0 && know.ContainsKey($"O{o.Id}")))
-            if (alt < o.MaxAlt) l.Add(new(o.Name, know[$"O{o.Id}"].X, know[$"O{o.Id}"].Z, o.Range * (alt < 1500 ? 0.45 : 1), Leth(o.Sys)));   // bekannte, nicht wahre Stellung
+            l.Add(new(o.Name, know[$"O{o.Id}"].X, know[$"O{o.Id}"].Z, RangeAt(o, 3000), Scenario.Leth(o.Sys), o.MinRange, o.IsIR, o.Range, o.MinAlt, o.MaxAlt));   // bekannte, nicht wahre Stellung
         foreach (var u in w.Units.Where(u => u.Side == s.Enemy() && u.Kind == UK.Shorad))
-            if (alt < 3800 && know.TryGetValue($"U{u.Id}", out var k)) l.Add(new($"Air defense {u.Name}", k.X, k.Z, 9000, 1.5));
+            if (know.TryGetValue($"U{u.Id}", out var k)) l.Add(new($"Air defense {u.Name}", k.X, k.Z, 9000, 1.5, 9000, false, 9000, 0, 3800));
         foreach (var c in w.Convoys.Where(c => c.Navy && c.Side == s.Enemy() && know.ContainsKey($"C{c.Id}")))   // Schiffsflugabwehr
             l.Add(new(c.Name, know[$"C{c.Id}"].X, know[$"C{c.Id}"].Z, Sim.NavyRange(c), 2));
         return l;
+    }
+    /// Same list at a given altitude: R = effective range there, threats outside their band are dropped.
+    public static List<Threat> Threats(World w, Side s, double alt) => Threats(w, s).Select(t => t with { R = t.RangeAt(alt) }).Where(t => t.R > 0).ToList();
+
+    /// SAM effective engagement range at an altitude (m): IR = flat band, radar = linear MinRange..Range across MinAlt..MaxAlt.
+    public static double RangeAt(Obj o, double alt)
+    {
+        if (o.Range <= 0) return 0;
+        if (o.IsIR) return alt >= o.MinAlt && alt <= o.MaxAlt ? o.Range : 0;
+        if (o.MaxAlt <= 0) return o.Range;
+        if (alt > o.MaxAlt || alt < o.MinAlt) return 0;
+        if (o.Range <= o.MinRange) return o.Range;
+        return o.MinRange + (o.Range - o.MinRange) * (alt - o.MinAlt) / (o.MaxAlt - o.MinAlt);
     }
 
     /// Bekannte feindliche Jäger: Patrouillen (Sichtung < 30 min) und Fliegerhorste mit Jagdstaffeln – zum Umfliegen und für Sweep/Begleitschutz.
@@ -203,44 +225,88 @@ static class Air
     /// Threat grid local to the planned leg: the box spans the leg's endpoints plus margin, so A*
     /// works on every map (a fixed global box clamped out-of-range points to its edge and turned
     /// routes on other maps into map-around detours).
+    /// Radar ranges depend on altitude (engagement band) and bearing (terrain masking, ECE-495 effective range);
+    /// IR systems have a flat band, no horizon.
     public sealed class ThreatGrid
     {
+        const int B = 24;   // bearing directions for the masking table
         public readonly double X0, Z0;
         public readonly int GW, GH;
-        public readonly double[] C;
-        public ThreatGrid(P a, P b, List<Threat> th)
+        public readonly double[] Alts;
+        readonly List<Threat> th;
+        public readonly double[][] C;
+        public readonly double[][][] Rm;   // [threat][alt][bearing]: effective range
+
+        public ThreatGrid(P a, P b, List<Threat> th, IEnumerable<double> alts, Theater? ter = null)
         {
+            this.th = th;
+            Alts = alts.OrderBy(x => x).Distinct().ToArray();
+            if (Alts.Length == 0) Alts = [3000];
             const double M = 150000;   // margin covers CAS hold points (46 km), orbit/egress offsets (25-30 km), and detours around SAM screens
             X0 = Math.Min(a.X, b.X) - M; Z0 = Math.Min(a.Z, b.Z) - M;
             GH = Math.Max(1, (int)Math.Ceiling((Math.Max(a.X, b.X) + M - X0) / GC));
             GW = Math.Max(1, (int)Math.Ceiling((Math.Max(a.Z, b.Z) + M - Z0) / GC));
-            C = new double[GW * GH];
-            double dx = b.X - a.X, dz = b.Z - a.Z, l2 = dx * dx + dz * dz;
-            for (int i = 0; i < C.Length; i++)
+            C = Alts.Select(_ => new double[GW * GH]).ToArray();
+            Rm = th.Select(t => Alts.Select(alt =>
             {
-                var c = Cell(i);
-                double cost = 1;
-                foreach (var t in th)
+                double r = t.RangeAt(alt);
+                var tb = new double[B];
+                if (r <= 0) return tb;
+                if (t.IR || ter == null) { for (int k = 0; k < B; k++) tb[k] = r; return tb; }
+                double hSite = ter.Height(t.X, t.Z);
+                for (int k = 0; k < B; k++)
                 {
-                    double d = Geo.Dist(c.X, c.Z, t.X, t.Z);
-                    if (d < t.R + GC) cost += t.Leth * 8 * (1.2 - Math.Min(1, d / (t.R + GC)) * 0.6);   // crossing a ring is clearly more expensive than a reasonable detour
+                    double brg = 360.0 * k / B, ridge = 0;
+                    for (double d = 3000; d <= r; d += 3000) { var p = Geo.Move(new P(t.X, t.Z), brg, d); ridge = Math.Max(ridge, ter.Height(p.X, p.Z)); }
+                    tb[k] = alt <= ridge ? 0 : Math.Min(r, 4.12 * (Math.Sqrt(hSite + 30) + Math.Sqrt(Math.Max(alt - ridge, 1))) * 1000);   // ECE-495 horizon: 4.12*(sqrt(m)+sqrt(m)) = km
                 }
-                if (l2 > 0)   // tiny off-axis penalty: A* tie-breaks (equal-cost staircases) toward the direct line, still well below any threat cost (40 km off-axis = 0.4 < 9.6)
+                return tb;
+            }).ToArray()).ToArray();
+            double dx = b.X - a.X, dz = b.Z - a.Z, l2 = dx * dx + dz * dz;
+            for (int ai = 0; ai < Alts.Length; ai++)
+                for (int i = 0; i < C[ai].Length; i++)
                 {
-                    double f = Math.Clamp(((c.X - a.X) * dx + (c.Z - a.Z) * dz) / l2, 0, 1);
-                    double ex = c.X - (a.X + f * dx), ez = c.Z - (a.Z + f * dz);
-                    cost += Math.Sqrt(ex * ex + ez * ez) * 0.00001;
+                    var c = Cell(i);
+                    double cost = 1;
+                    for (int t = 0; t < th.Count; t++)
+                    {
+                        double r = Rm[t][ai][(int)(Geo.Brg(new P(th[t].X, th[t].Z), c) / 360 * B) % B];
+                        if (r <= 0) continue;
+                        double d = Geo.Dist(c.X, c.Z, th[t].X, th[t].Z);
+                        if (d < r + GC) cost += th[t].Leth * 8 * (1.2 - Math.Min(1, d / (r + GC)) * 0.6);   // crossing a ring is clearly more expensive than a reasonable detour
+                    }
+                    if (l2 > 0)   // tiny off-axis penalty: A* tie-breaks (equal-cost staircases) toward the direct line, still well below any threat cost (40 km off-axis = 0.4 < 9.6)
+                    {
+                        double f = Math.Clamp(((c.X - a.X) * dx + (c.Z - a.Z) * dz) / l2, 0, 1);
+                        double ex = c.X - (a.X + f * dx), ez = c.Z - (a.Z + f * dz);
+                        cost += Math.Sqrt(ex * ex + ez * ez) * 0.00001;
+                    }
+                    C[ai][i] = cost;
                 }
-                C[i] = cost;
-            }
         }
         public P Cell(int i) => new(X0 + (i / GW + 0.5) * GC, Z0 + (i % GW + 0.5) * GC);
         public int Idx(P p) => Math.Clamp((int)((p.X - X0) / GC), 0, GH - 1) * GW + Math.Clamp((int)((p.Z - Z0) / GC), 0, GW - 1);
-        public double CostAt(P p) => C[Idx(p)];
+        int Ai(double alt) { int k = 0; double bd = double.MaxValue; for (int i = 0; i < Alts.Length; i++) { double d = Math.Abs(Alts[i] - alt); if (d < bd) { bd = d; k = i; } } return k; }
+        public double CostAt(P p, double alt) => C[Ai(alt)][Idx(p)];
 
-        /// A* over the threat grid; returns intermediate points (without a and b), simplified.
-        public List<P> Route(P a, P b)
+        /// Threat exposure of a straight leg at the given altitude plus its length – for merging waypoints: drop the one whose joined leg is cheapest.
+        public double LegCost(P a, P b, double alt)
         {
+            double e = 0;
+            int n = Math.Max(1, (int)(Geo.Dist(a, b) / 5000));
+            for (int i = 0; i <= n; i++)
+            {
+                var p = Geo.Lerp(a, b, (double)i / n);
+                double c = CostAt(p, alt) - 1;
+                if (c > 0.01) e += c;
+            }
+            return e + Geo.Dist(a, b) / 1000;
+        }
+
+        /// A* over the threat grid at the given altitude; returns intermediate points (without a and b), simplified.
+        public List<P> Route(P a, P b, double alt)
+        {
+            var C = this.C[Ai(alt)];
             int s = Idx(a), t = Idx(b);
             var dist = new Dictionary<int, double> { [s] = 0 };
             var prev = new Dictionary<int, int>();
@@ -296,6 +362,31 @@ static class Air
             foreach (var t in th) if (Geo.Dist(p.X, p.Z, t.X, t.Z) < t.R) e += t.Leth * len / n / 1000;
         }
         return e;
+    }
+
+    /// Altitude plans for a leg: low = terrain + 300 m (MTR), mid = max(3.000, terrain + 300), cruise = max(package, terrain + 700).
+    /// Low flight is only a candidate where it can beat the others; never the default.
+    public static double[] Plans(World w, Obj b, P tgt, double alt, string type)
+    {
+        var home = new P(b.X, b.Z);
+        double safe = 0;
+        int n = Math.Max(1, (int)(Geo.Dist(home, tgt) / 5000));
+        for (int i = 0; i <= n; i++) { var p = Geo.Lerp(home, tgt, (double)i / n); safe = Math.Max(safe, w.Th.Peak(p.X, p.Z, 3000)); }
+        double lowA = safe + 300;
+        return Helo(type) ? [lowA] : [lowA, Math.Max(3000, lowA), Math.Max(alt, safe + 700)];
+    }
+
+    /// Line of sight a→b above the terrain (+2 m), sampled every 200 m.
+    static bool CanSee(Theater th, P a, double altA, P b, double altB)
+    {
+        int n = Math.Max(1, (int)(Geo.Dist(a, b) / 200));
+        for (int i = 1; i < n; i++)
+        {
+            double f = (double)i / n;
+            var p = Geo.Lerp(a, b, f);
+            if (th.Height(p.X, p.Z) + 2 > altA + (altB - altA) * f) return false;
+        }
+        return true;
     }
 
     // ---------- Planung ----------
@@ -649,8 +740,10 @@ static class Air
         var b = BaseOf(w, q);
         if (task == "Antiship" && w.Convoys.FirstOrDefault(c => c.Id == id) is { Navy: true } nv)   // Abschuss außerhalb der Schiffsflugabwehr
             tgt = Geo.Move(tgt, Geo.Brg(tgt, new P(b.X, b.Z)), Math.Clamp(Sim.NavyRange(nv) + 10000, 40000, 90000));
-        var grid = new ThreatGrid(new(b.X, b.Z), tgt, [.. threats, .. air]);   // around SAM screens and known fighters
-        var path = grid.Route(new(b.X, b.Z), tgt);
+        var galts = Plans(w, b, tgt, alt, q.Type);
+        if (jet) galts = [.. galts, 7500.0];   // SEAD/Jammer fly at 7500 m
+        var grid = new ThreatGrid(new(b.X, b.Z), tgt, [.. Threats(w, s), .. air], galts, w.Th);   // around SAM screens and known fighters
+        var path = grid.Route(new(b.X, b.Z), tgt, alt);
         double transit = (Geo.Dist(b.X, b.Z, tgt.X, tgt.Z) * 1.15) / PerfOf(q.Type).Spd;
         var t0 = tot ?? Round5(w.Time.AddMinutes(45).AddSeconds(transit));
         double risk = 0, arisk = 0; var prevP = new P(b.X, b.Z);
@@ -672,7 +765,7 @@ static class Air
             if (jq != null)                                                     // Störer: Stand-off außerhalb der Schirme, deckt das Paket von TOT −8 bis +12 min
             {
                 var jb = BaseOf(w, jq); double hb = Geo.Brg(tgt, new P(jb.X, jb.Z));
-                var sp = new[] { 40000, 55000, 70000, 85000 }.SelectMany(d => new[] { 0, -35, 35 }.Select(o => (d, p: Geo.Move(tgt, (hb + o + 360) % 360, d)))).MinBy(c => grid.CostAt(c.p) * 1e6 + c.d).p;
+                var sp = new[] { 40000, 55000, 70000, 85000 }.SelectMany(d => new[] { 0, -35, 35 }.Select(o => (d, p: Geo.Move(tgt, (hb + o + 360) % 360, d)))).MinBy(c => grid.CostAt(c.p, 7500) * 1e6 + c.d).p;
                 var f = NewFlight(w, p, jq, "Jammer", 2, sp, t0.AddMinutes(-8), 7500, 20, grid);
                 f.Why = $"Stand-off jamming for {p.Name}: enemy radars see the package only inside burn-through range";
             }
@@ -690,7 +783,7 @@ static class Air
             var used = w.Flights.Where(f => f.Pkg == p.Id).Select(f => f.Sqn).ToHashSet();
             var sq = w.Sqns.Where(x => x.Side == s && x.Roles.Contains("Sweep") && !used.Contains(x.Id) && Usable(w, x, 2) && Geo.Dist(BaseOf(w, x).X, BaseOf(w, x).Z, tgt.X, tgt.Z) < PerfOf(x.Type).Radius * 1000)
                 .OrderBy(x => Geo.Dist(BaseOf(w, x).X, BaseOf(w, x).Z, tgt.X, tgt.Z)).FirstOrDefault();
-            if (sq != null) { var sb = BaseOf(w, sq); var f = NewFlight(w, p, sq, "Sweep", 2, tgt, t0.AddMinutes(-8), alt + 2500, 0, new ThreatGrid(new(sb.X, sb.Z), tgt, threats)); f.Why = $"Fighter sweep ahead of {p.Name}: enemy fighters on the route"; }
+            if (sq != null) { var sb = BaseOf(w, sq); var f = NewFlight(w, p, sq, "Sweep", 2, tgt, t0.AddMinutes(-8), alt + 2500, 0, new ThreatGrid(new(sb.X, sb.Z), tgt, Threats(w, s), Plans(w, sb, tgt, alt + 2500, sq.Type), w.Th)); f.Why = $"Fighter sweep ahead of {p.Name}: enemy fighters on the route"; }
             else why += " · ⚠ fighters on the route, no fighter sweep available";
         }
         core.Why = why;
@@ -742,7 +835,7 @@ static class Air
         f.Sqn = q.Id; f.Type = q.Type; f.Pyl = null;
         f.Load = PickLoad(w, q, f.Task, f.N);
         f.Missiles = A2aCount(f.Load) * f.N; f.Arm = ArmCount(f.Load) * f.N;
-        f.Route = BuildRoute(w, f, b, tgt, f.Tot, alt, station, new ThreatGrid(new(b.X, b.Z), tgt, [.. Threats(w, f.Side, alt), .. AirThreats(w, f.Side)]));
+        f.Route = BuildRoute(w, f, b, tgt, f.Tot, alt, station, new ThreatGrid(new(b.X, b.Z), tgt, [.. Threats(w, f.Side), .. AirThreats(w, f.Side)], Plans(w, b, tgt, alt, q.Type), w.Th));
         f.Takeoff = f.Route[0].T; f.Land = f.Route[^1].T; f.X = f.Route[0].X; f.Z = f.Route[0].Z;
     }
 
@@ -789,7 +882,7 @@ static class Air
         f.Missiles = A2aCount(f.Load) * n;
         f.Arm = ArmCount(f.Load) * n;
         var b0 = BaseOf(w, q);
-        f.Route = BuildRoute(w, f, b0, tgt, tot, alt, station, grid ?? new ThreatGrid(new(b0.X, b0.Z), tgt, Threats(w, q.Side, alt)));
+        f.Route = BuildRoute(w, f, b0, tgt, tot, alt, station, grid ?? new ThreatGrid(new(b0.X, b0.Z), tgt, Threats(w, q.Side), Plans(w, b0, tgt, alt, q.Type), w.Th));
         f.Takeoff = f.Route[0].T; f.Land = f.Route[^1].T;
         f.X = f.Route[0].X; f.Z = f.Route[0].Z;
         p.Flights.Add(f.Id);
@@ -797,7 +890,9 @@ static class Air
         return f;
     }
 
-    /// Route: Start – Navigation (um Bedrohungen) – Push – IP – Ziel – Abflug – Navigation – Landung. Zeiten rückwärts von der TOT.
+    /// Route: Start – Navigation (um Bedrohungen) – Push – IP – Ziel – Abflug – Navigation (gleiche Straße zurück) – Landung. Zeiten rückwärts von der TOT.
+    /// Waypoint budget: max 8 between takeoff and landing (F-14A/B = 3 numbered + 5 NTP + home still fits);
+    /// nav points are merged to fit, tactical points (Push/IP/Target/Egress) are kept.
     public static List<Wp> BuildRoute(World w, Flight f, Obj b, P tgt, DateTime tot, double alt, double station, ThreatGrid grid)
     {
         var perf = PerfOf(f.Type);
@@ -810,14 +905,48 @@ static class Air
         bool orbit = station > 0 || f.Task is "CAP" or "AWACS" or "Tanker";
         P? front = orbit && f.TargetKind == "node" && f.Target >= 0 && f.Target < w.Nodes.Count ? new P(w.Nodes[f.Target].X, w.Nodes[f.Target].Z) : null;
         if (front is { } fp) tgt = Hold(w, f.Side, fp);                    // CAS (und ihre SEAD) wartet diesseits der Kontaktlinie, auf Abruf über die Front
-        List<P> Way(P a, P z)                                               // Hubschrauber: Umweg übers Gebirge → direkt (Reach prüft den Direktweg)
+        bool helo = Helo(f.Type);
+        bool atk = !orbit && f.Task != "CSAR" && land == b;
+        double[] cand = atk ? grid.Alts : [grid.Alts.Max()];
+        List<P> Way(P a, P z, double alt)                                            // Hubschrauber: Umweg übers Gebirge → direkt (Reach prüft den Direktweg)
         {
-            var r = grid.Route(a, z);
-            if (!Helo(f.Type)) return r;
+            var r = grid.Route(a, z, alt);
+            if (!helo) return r;
             var q = r.Prepend(a).Append(z).ToList();
-            return Enumerable.Range(1, q.Count - 1).Any(i => Math.Max(w.Th.Peak(q[i].X, q[i].Z, 3000), w.Th.Peak((q[i - 1].X + q[i].X) / 2, (q[i - 1].Z + q[i].Z) / 2, 3000)) + 150 > perf.Ceil) ? [] : r;
+            return Enumerable.Range(1, q.Count - 1).Any(i => Math.Max(w.Th.Peak(q[i].X, q[i].Z, 3000), w.Th.Peak((q[i - 1].X + q[i].X) / 2, (q[i - 1].Z + q[i].Z) / 2, 3000)) + 300 > perf.Ceil) ? [] : r;
         }
-        var inb = Way(home, tgt);
+        List<P> Merge(List<P> pts, P from, P to, double a, int n)                     // merge A* points down to at most n, dropping the cheapest to drop (exposure + length)
+        {
+            var l = pts.ToList();
+            while (l.Count > n)
+            {
+                int mi = 0; double mc = double.MaxValue;
+                for (int i = 0; i < l.Count; i++)
+                {
+                    var p = i == 0 ? from : l[i - 1];
+                    var q2 = i == l.Count - 1 ? to : l[i + 1];
+                    double c = grid.LegCost(p, q2, a);
+                    if (c < mc) { mc = c; mi = i; }
+                }
+                l.RemoveAt(mi);
+            }
+            return l;
+        }
+        double Len(P from, List<P> pts, P to) { double d = Geo.Dist(from, pts.Count > 0 ? pts[0] : to); for (int i = 1; i < pts.Count; i++) d += Geo.Dist(pts[i - 1], pts[i]); return d + Geo.Dist(pts.Count > 0 ? pts[^1] : from, to); }
+        List<P> inb = []; double altLeg = grid.Alts.Max();
+        if (atk)
+        {
+            // Altitude plans (Strike/SEAD/…): A* per candidate altitude; low flight only where it beats the others (BBQ only if strictly necessary)
+            List<P> best = []; double bs = double.MaxValue;
+            foreach (double a in cand)
+            {
+                var path = Way(home, tgt, a);
+                double score = Len(home, path, tgt) * (1 + (a == cand[0] ? 0.8 : a == cand[^1] ? 0 : 0.05));
+                if (score < bs) { bs = score; best = path; altLeg = a; }
+            }
+            inb = Merge(best, home, tgt, altLeg, 2);   // waypoint budget: inbound nav ≤ 2, the return mirrors the inbound (≤ 1)
+        }
+        else { altLeg = grid.Alts.Max(); inb = Way(home, tgt, altLeg); }
         var pts = new List<(P P, string Kind, string Name)>();
         foreach (var p in inb) pts.Add((p, "nav", ""));
         if (orbit)
@@ -825,7 +954,7 @@ static class Air
             var brgIn = Geo.Brg(pts.Count > 0 ? pts[^1].P : home, tgt);
             pts.Add((tgt, "orbit", f.Task == "CAS" ? "CAS station" : "Station"));
             double ob = (brgIn + 90) % 360;
-            if (front is { } fp2) { double fb = Geo.Brg(tgt, fp2); ob = new[] { (fb + 90) % 360, (fb + 270) % 360 }.MinBy(c => grid.CostAt(Geo.Move(tgt, c, 25000)) + (Helo(f.Type) ? w.Th.Peak(Geo.Move(tgt, c, 10000).X, Geo.Move(tgt, c, 10000).Z, 3000) : 0)); }   // Schenkel parallel zur Front, zur ruhigeren (Hubschrauber: niedrigeren) Seite
+            if (front is { } fp2) { double fb = Geo.Brg(tgt, fp2); ob = new[] { (fb + 90) % 360, (fb + 270) % 360 }.MinBy(c => grid.CostAt(Geo.Move(tgt, c, 25000), altLeg) + (Helo(f.Type) ? w.Th.Peak(Geo.Move(tgt, c, 10000).X, Geo.Move(tgt, c, 10000).Z, 3000) : 0)); }   // Schenkel parallel zur Front, zur ruhigeren (Hubschrauber: niedrigeren) Seite
             pts.Add((Geo.Move(tgt, ob, f.Task is "Tanker" ? 40000 : Helo(f.Type) ? 10000 : 25000), "orbit2", "Station end"));
         }
         else if (f.Task == "CSAR") pts.Add((tgt, "target", "Pilot"));     // Rettung: direkt hin, landen, zurück
@@ -834,26 +963,69 @@ static class Air
         {
             var last = pts.Count > 0 ? pts[^1].P : home;
             double dl = Geo.Dist(last, tgt);
-            var ip = dl > 30000 ? Geo.Move(tgt, Geo.Brg(tgt, last), 25000) : Geo.Move(tgt, (Geo.Brg(tgt, home) + 30) % 360, 25000);
-            if (pts.Count > 0 && dl < 30000) pts.RemoveAt(pts.Count - 1);
-            if (pts.Count == 0) pts.Add((Geo.Lerp(home, ip, 0.4), "nav", ""));
+            double ib = dl > 30000 ? Geo.Brg(tgt, last) : (Geo.Brg(tgt, home) + 30) % 360;   // attack approach: the bearing of the road we came in on
+            if (dl > 30000 && !CanSee(w.Th, Geo.Move(tgt, ib, 25000), altLeg, tgt, altLeg))   // no line of sight to the target: nearest visible bearing (30° grid)
+                for (int i = 1; i <= 5; i++)
+                {
+                    double c1 = (ib + 30.0 * i + 360) % 360, c2 = (ib - 30.0 * i + 360) % 360;
+                    if (CanSee(w.Th, Geo.Move(tgt, c1, 25000), altLeg, tgt, altLeg)) { ib = c1; break; }
+                    if (CanSee(w.Th, Geo.Move(tgt, c2, 25000), altLeg, tgt, altLeg)) { ib = c2; break; }
+                }
+            var ip = Geo.Move(tgt, ib, 25000);
+            if (dl < 30000 && pts.Count > 0) pts.RemoveAt(pts.Count - 1);
+            if (pts.Count == 0) pts.Add((Geo.Lerp(home, ip, 0.4), "nav", ""));   // direct leg: one synthetic push point
+            var navIn = pts.Select(x => x.P).ToList();
             pts[^1] = (pts[^1].P, "push", "Push");
             pts.Add((ip, "ip", "IP"));
             pts.Add((tgt, "target", "Target"));
-            var ebrg = Enumerable.Range(0, 12).Select(i => (Geo.Brg(tgt, home) + i * 30) % 360).MinBy(c => grid.CostAt(Geo.Move(tgt, c, 30000)));   // quietest egress side, like the CAS station arm
-            var eg = Geo.Move(tgt, ebrg, 30000);
+            var eg = Geo.Move(tgt, ib, 30000);     // egress on the approach side: the return takes the same road
             pts.Add((eg, "egress", "Egress"));
+            // Return: the same road as the outbound (mirror of the inbound, without the push point) – no fresh A* (no map-around detour)
+            foreach (var p in navIn.Take(navIn.Count - 1).Reverse()) pts.Add((p, "nav", ""));
         }
-        var outb = Way(pts[^1].P, lp);
-        foreach (var p in outb) pts.Add((p, "nav", ""));
-        // Zeiten: Ankunft am Ziel/Station = TOT, davor rückwärts
+        if (!atk)
+        {
+            var outb = Way(pts[^1].P, lp, altLeg);
+            foreach (var p in outb) pts.Add((p, "nav", ""));
+            while (pts.Count > 8)   // waypoint budget: max 8 between takeoff and landing
+            {
+                int mi = -1; double mc = double.MaxValue;
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    if (pts[i].Kind != "nav") continue;
+                    var a = i == 0 ? home : pts[i - 1].P;
+                    var bb = i == pts.Count - 1 ? lp : pts[i + 1].P;
+                    double c = grid.LegCost(a, bb, altLeg);
+                    if (c < mc) { mc = c; mi = i; }
+                }
+                if (mi < 0) break;
+                pts.RemoveAt(mi);
+            }
+        }
+        double safe = 0;
+        var prevP = home;
+        foreach (var x in pts) { safe = Math.Max(safe, Math.Max(w.Th.Peak(x.P.X, x.P.Z, 3000), w.Th.Peak((prevP.X + x.P.X) / 2, (prevP.Z + x.P.Z) / 2, 3000))); prevP = x.P; }
+        double cruise = Math.Max(alt, safe + 700);
+        bool lowPlan = helo || (atk && grid.Alts.Length > 1 && altLeg == grid.Alts[0]);
+        var spd = new double[pts.Count];
+        var altF = new double[pts.Count];
+        prevP = home;
+        for (int i = 0; i < pts.Count; i++)
+        {
+            var p = pts[i].P;                                                 // low plan: 300 m above the highest terrain of the segment (MTR), 0.85 × full throttle
+            bool lw = lowPlan && pts[i].Kind is not ("orbit" or "orbit2");
+            altF[i] = lw ? Math.Max(w.Th.Peak(p.X, p.Z, 3000), w.Th.Peak((prevP.X + p.X) / 2, (prevP.Z + p.Z) / 2, 3000)) + 300 : Math.Max(altLeg, cruise);
+            spd[i] = lw && !helo ? v * 0.85 : v;
+            prevP = p;
+        }
+        // Zeiten: Ankunft am Ziel/Station = TOT, davor rückwärts (Geschwindigkeit je Wegpunkt)
         int ti = pts.FindIndex(x => x.Kind is "target" or "orbit");
         var times = new DateTime[pts.Count];
         times[ti] = tot;
-        for (int i = ti - 1; i >= 0; i--) times[i] = times[i + 1].AddSeconds(-Geo.Dist(pts[i].P, pts[i + 1].P) / v);
+        for (int i = ti - 1; i >= 0; i--) times[i] = times[i + 1].AddSeconds(-Geo.Dist(pts[i].P, pts[i + 1].P) / spd[i]);
         for (int i = ti + 1; i < pts.Count; i++)
         {
-            double sec = Geo.Dist(pts[i - 1].P, pts[i].P) / v;
+            double sec = Geo.Dist(pts[i - 1].P, pts[i].P) / spd[i];
             if (pts[i].Kind == "orbit2") sec = Math.Max(sec, station > 0 ? station * 60 : 60 * 60);
             times[i] = times[i - 1].AddSeconds(sec);
         }
@@ -861,25 +1033,17 @@ static class Air
         {
             int oi = pts.FindIndex(x => x.Kind == "orbit2");
             times[oi] = tot.AddMinutes(station);
-            for (int i = oi + 1; i < pts.Count; i++) times[i] = times[i - 1].AddSeconds(Geo.Dist(pts[i - 1].P, pts[i].P) / v);
+            for (int i = oi + 1; i < pts.Count; i++) times[i] = times[i - 1].AddSeconds(Geo.Dist(pts[i - 1].P, pts[i].P) / spd[i]);
         }
-        var t0 = (pts.Count > 0 ? times[0] : tot).AddSeconds(-Geo.Dist(home, pts[0].P) / v - 360);
+        var t0 = (pts.Count > 0 ? times[0] : tot).AddSeconds(-Geo.Dist(home, pts[0].P) / spd[0] - 360);
         r.Add(new Wp { Name = b.Name, Kind = "start", X = b.X, Z = b.Z, Alt = elev, Spd = 0, T = t0 });
-        double safe = 0;
-        var prevP = home;
-        foreach (var x in pts) { safe = Math.Max(safe, Math.Max(w.Th.Peak(x.P.X, x.P.Z, 3000), w.Th.Peak((prevP.X + x.P.X) / 2, (prevP.Z + x.P.Z) / 2, 3000))); prevP = x.P; }
-        double cruise = Math.Max(alt, safe + 700);
-        bool lowOk = Attack.Contains(f.Task) || f.Task == "SEAD", helo = Helo(f.Type);
-        prevP = home;
+        int wpi = 0;   // nav points get default names (WP1, WP2, …) in route order
         for (int i = 0; i < pts.Count; i++)
         {
-            var p = pts[i].P;                                                 // Angreifer: in Bedrohungszellen Tiefflug 150 m über dem höchsten Gelände des Abschnitts
-            bool low = helo || lowOk && pts[i].Kind is not ("orbit" or "orbit2") && grid.CostAt(p) > 1.5;
-            double a = low ? Math.Max(w.Th.Peak(p.X, p.Z, 3000), w.Th.Peak((prevP.X + p.X) / 2, (prevP.Z + p.Z) / 2, 3000)) + 150 : cruise;
-            r.Add(new Wp { Name = pts[i].Name, Kind = pts[i].Kind, X = p.X, Z = p.Z, Alt = Math.Min(a, cruise), Spd = v, T = times[i] });
-            prevP = p;
+            var p = pts[i].P;
+            r.Add(new Wp { Name = pts[i].Name == "" ? $"WP{++wpi}" : pts[i].Name, Kind = pts[i].Kind, X = p.X, Z = p.Z, Alt = Math.Min(altF[i], cruise), Spd = spd[i], T = times[i] });
         }
-        var lastT = times[^1].AddSeconds(Geo.Dist(pts[^1].P, lp) / v + 300);
+        var lastT = times[^1].AddSeconds(Geo.Dist(pts[^1].P, lp) / spd[^1] + 300);
         r.Add(new Wp { Name = land.Name, Kind = "land", X = land.X, Z = land.Z, Alt = w.Th.Height(land.X, land.Z), Spd = v * 0.6, T = lastT });
         return r;
     }
@@ -957,7 +1121,10 @@ static class Air
         {
             var a = f.Route[i - 1]; var b = f.Route[i];
             foreach (var t in Threats(w, f.Side, Math.Min(a.Alt, b.Alt)))
-                if (Geo.SegDist(new P(t.X, t.Z), new P(a.X, a.Z), new P(b.X, b.Z)) < t.R) hits[t.Name] = Math.Max(hits.GetValueOrDefault(t.Name), t.Leth);
+            {
+                double dd = Geo.SegDist(new P(t.X, t.Z), new P(a.X, a.Z), new P(b.X, b.Z));
+                if (dd >= t.MinR && dd < t.R) hits[t.Name] = Math.Max(hits.GetValueOrDefault(t.Name), t.Leth);   // below the minimum range the missile can't launch
+            }
         }
         l.Add(hits.Count == 0 ? "✓ no known air defenses on the route" : "⚠ Route through known air defenses: " + string.Join(", ", hits.OrderByDescending(h => h.Value).Select(h => h.Key)));
         for (int i = 1; i < f.Route.Count; i++)
@@ -1343,10 +1510,11 @@ static class Air
             foreach (var f in air.Where(f => f.Side != o.Side && f.Alive > 0))
             {
                 double d = Geo.Dist(o.X, o.Z, f.X, f.Z);
-                if (d > o.Range || f.Alt > o.MaxAlt) continue;
+                double rr = RangeAt(o, f.Alt);
+                if (rr <= 0 || d > rr || d < o.MinRange) continue;   // below the minimum range the missile can't launch
                 if (f.Alt < w.Th.Peak(f.X, f.Z, 3000) + 400 && d > 15000) continue;     // Tiefflug (wie in BuildRoute geplant) unterfliegt das Radar
                 bool cue = Sim.Radar(w, o.Side, f.X, f.Z, f.Alt) != null;
-                if (!cue && d > o.Range * 0.5) continue;                       // EMCON: ohne Zielzuweisung (Frühwarnradar/AWACS) schaltet die Batterie erst spät auf
+                if (!cue && d > rr * 0.5) continue;                       // EMCON: ohne Zielzuweisung (Frühwarnradar/AWACS) schaltet die Batterie erst spät auf
                 if (air.Any(s => s.Side == f.Side && s.Task == "SEAD" && s.Arm > 0 && s.Alive > 0 && Geo.Dist(s.X, s.Z, o.X, o.Z) < 80000) && w.Chance(0.5))
                 {
                     if (o.QuietUntil < w.Time.AddMinutes(-30)) w.Log(o.Side, "flugabwehr", $"{o.Name} goes dark: enemy SEAD with anti-radiation missiles nearby.", o.X, o.Z);
@@ -1354,7 +1522,7 @@ static class Air
                     break;
                 }
                 bool jam = air.Any(s => s.Side == f.Side && s.Task == "Jammer" && s.Alive > 0 && Geo.Dist(s.X, s.Z, o.X, o.Z) < 120000);
-                if (jam && d > o.Range * 0.4) continue;                         // Störer im Paket: Radar sieht erst innerhalb der Burn-through-Entfernung
+                if (jam && d > rr * 0.4) continue;                         // Störer im Paket: Radar sieht erst innerhalb der Burn-through-Entfernung
                 if (o.Decoy && o.Exposed) break;                                // entlarvte Attrappe: niemand fällt mehr darauf herein
                 if (!w.Chance(cue ? 0.35 : 0.2)) continue;
                 w.Intel(f.Side)[$"O{o.Id}"] = new Sight { X = o.X, Z = o.Z, T = w.Time, Src = $"RWR {f.Callsign}", Str = o.Health };

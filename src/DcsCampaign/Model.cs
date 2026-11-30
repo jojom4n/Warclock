@@ -19,7 +19,8 @@ public class Obj
     public OK Kind;
     public string Name = "", Sys = "";
     public Side Side;
-    public double X, Z, Value = 1, Stock, Fuel, Cap, Output, Range, MaxAlt, Flow;   // Stock = Munition/Material t, Fuel = Sprit t (je bis Cap); Flow: Brücke, t Nachschub der letzten ~24 h
+    public double X, Z, Value = 1, Stock, Fuel, Cap, Output, Range, MinRange, MaxAlt, MinAlt, Flow;   // Stock = Munition/Material t, Fuel = Sprit t (je bis Cap); Flow: Brücke, t Nachschub der letzten ~24 h
+    public bool IsIR;                     // SAM: IR seeker (flat band, no radar horizon)
     public DateTime QuietUntil;
     public bool InDcs, Decoy, Exposed;          // Attrappe (Flugabwehr-Täuschung); vom Gegner als Attrappe erkannt
     public Dictionary<string, int>? Arms;       // Waffenbestand je Klasse (Flugplätze, Air.ArmClasses), null = noch nicht angelegt (Soll)
@@ -284,6 +285,16 @@ public class World
         w.Th = th ?? Theater.Get(w.Map);
         Geo.Use(w.Th.Map);
         w.Link();
+        // Old saves: fill in the SAM engagement bands from the catalog (unknown systems keep their stored values)
+        foreach (var o in w.Objs)
+            if (o.Kind == OK.Sam && Scenario.Specs.TryGetValue(o.Sys, out var sp))
+            {
+                if (o.Range <= 0) o.Range = sp.MaxKm * 1000;
+                if (o.MinRange <= 0) o.MinRange = sp.MinKm * 1000;
+                if (o.MaxAlt <= 0) o.MaxAlt = sp.MaxAlt;
+                if (o.MinAlt <= 0) o.MinAlt = sp.MinAlt;
+                o.IsIR = sp.IR;
+            }
         return w;
     }
     public static string J(object o) => JsonSerializer.Serialize(o, Js);
